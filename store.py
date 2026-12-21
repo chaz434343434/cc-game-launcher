@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import threading
 import urllib.error
 import urllib.request
@@ -68,11 +69,36 @@ def ask_release(game):
     return rel
 
 
-class Download:
-    """Gets one game into its own folder in the library. state: waiting | loading | unpacking | done | failed"""
+STAGE = ".cc_update"        # beside the game while it is being updated, so the swap is a quick rename
 
-    def __init__(self, game, release, library):
-        self.game, self.release = game, release
+
+def wipe(folder):
+    def writable(func, path, _):
+        os.chmod(path, stat.S_IWRITE)       # Evolution Sim's exe is read-only
+        func(path)
+    if os.path.isdir(folder):
+        shutil.rmtree(folder, onerror=writable)
+
+
+def in_use(target, whole_folder):
+    """Is this copy running? A folder game counts as running when anything in its folder is."""
+    exe = os.path.normcase(os.path.realpath(target))
+    home = os.path.dirname(exe) + os.sep
+    for p in scan.running():
+        p = os.path.normcase(os.path.realpath(p))
+        if p == exe or (whole_folder and p.startswith(home)):
+            return True
+    return False
+
+
+class Download:
+    """Gets one game into its own folder in the library, or, with `target` (the exe of a copy that is already
+    on this PC), updates that copy where it is. state: waiting | loading | unpacking | done | failed"""
+
+    def __init__(self, game, release, library, target=None):
+        self.game, self.release, self.target = game, release, target
+        self.zipped = game["asset"].lower().endswith(".zip")
+        self.noted = False          # the app has seen that it is done
         self.folder = os.path.join(library, re.sub(r'[^A-Za-z0-9 _-]', "", game["name"]).strip() or game["id"])
         self.state, self.progress, self.problem, self.path = "waiting", 0.0, "", ""
 
@@ -81,39 +107,27 @@ class Download:
             self._run()
             self.state = "done"
         except Exception as e:
-            self.problem = "No internet?" if isinstance(e, urllib.error.URLError) else str(e)[:80]
+            self.problem = ("No internet?" if isinstance(e, urllib.error.URLError)
+                            else "Windows won't let me change its files" if isinstance(e, PermissionError)
+                            else str(e)[:80])
             self.state = "failed"
 
     def _run(self):
         r = self.release
         if not 0 < r.size <= MAX_SIZE:
             raise ValueError("odd size")
+        if self.target:
+            self._update()
+            return
         os.makedirs(self.folder, exist_ok=True)
         if shutil.disk_usage(self.folder).free < r.size * 4:
             raise ValueError("Not enough disk space")
         part = os.path.join(self.folder, "download.part")
-        self.state = "loading"
         try:
-            done, h = 0, hashlib.sha256()
-            req = urllib.request.Request(r.url, headers={"User-Agent": "cc-game-launcher"})
-            with urllib.request.urlopen(req, timeout=30,
-                                        context=ssl_context() if r.url.startswith("https") else None) as src, \
-                    open(part, "wb") as f:
-                while True:
-                    piece = src.read(2 ** 17)
-                    if not piece:
-                        break
-                    done += len(piece)
-                    if done > r.size:
-                        break
-                    h.update(piece)
-                    f.write(piece)
-                    self.progress = done / r.size
-            if done != r.size or (r.sha and h.hexdigest() != r.sha):
-                raise ValueError("The download was damaged, try again")
+            self._fetch(part)
             self.state = "unpacking"
-            if self.game["asset"].lower().endswith(".zip"):
-                self.path = self._unzip(part)
+            if self.zipped:
+                self.path = self._unzip(part, self.folder)
             else:
                 self.path = os.path.join(self.folder, self.game["exe"])
                 os.replace(part, self.path)
@@ -121,8 +135,89 @@ class Download:
             if os.path.exists(part):
                 os.remove(part)
 
-    def _unzip(self, part):
-        root = os.path.realpath(self.folder)
+    def _fetch(self, part):
+        """Download the release's file to `part` and check it."""
+        r = self.release
+        self.state = "loading"
+        done, h = 0, hashlib.sha256()
+        req = urllib.request.Request(r.url, headers={"User-Agent": "cc-game-launcher"})
+        with urllib.request.urlopen(req, timeout=30,
+                                    context=ssl_context() if r.url.startswith("https") else None) as src, \
+                open(part, "wb") as f:
+            while True:
+                piece = src.read(2 ** 17)
+                if not piece:
+                    break
+                done += len(piece)
+                if done > r.size:
+                    break
+                h.update(piece)
+                f.write(piece)
+                self.progress = done / r.size
+        if done != r.size or (r.sha and h.hexdigest() != r.sha):
+            raise ValueError("The download was damaged, try again")
+
+    def _closed(self):
+        if in_use(self.target, self.zipped):
+            raise ValueError("Close the game first, then update")
+
+    def _update(self):
+        """Everything is prepared beside the old version first. Then the files change places by renaming;
+        if any of them won't, all the old ones go back."""
+        self._closed()
+        home = os.path.dirname(self.target)
+        if shutil.disk_usage(home).free < self.release.size * 4:
+            raise ValueError("Not enough disk space")
+        stage = os.path.join(home, STAGE)
+        wipe(stage)
+        fresh, old = os.path.join(stage, "new"), os.path.join(stage, "old")
+        os.makedirs(fresh)
+        os.makedirs(old)
+        try:
+            part = os.path.join(stage, "download.part")
+            self._fetch(part)
+            self.state = "unpacking"
+            mine = os.path.basename(self.target)         # it may have been renamed: keep that name
+            if self.zipped:
+                exe = self._unzip(part, fresh)
+                fresh = os.path.dirname(exe)
+                if os.path.basename(exe) != mine:
+                    os.rename(exe, os.path.join(fresh, mine))
+            else:
+                os.replace(part, os.path.join(fresh, mine))
+            self._closed()                               # it may have been started meanwhile
+            self._swap(home, fresh, old, mine)
+            self.path = self.target
+        finally:
+            # `old` still holds something only if putting it back failed: then it must not be deleted
+            if self.path or not os.listdir(old):
+                try:
+                    wipe(stage)
+                except OSError:
+                    pass                                 # leftovers are cleared by the next update
+
+    @staticmethod
+    def _swap(home, fresh, old, exe):
+        # the exe goes first: if the game is in use after all, that is noticed before anything else moved
+        names = sorted(os.listdir(fresh), key=lambda n: n != exe)
+        moved, placed = [], []
+        try:
+            for n in names:
+                if os.path.lexists(os.path.join(home, n)):
+                    os.rename(os.path.join(home, n), os.path.join(old, n))
+                    moved.append(n)
+            for n in names:
+                os.rename(os.path.join(fresh, n), os.path.join(home, n))
+                placed.append(n)
+        except OSError:
+            for n in placed:
+                os.rename(os.path.join(home, n), os.path.join(fresh, n))
+            for n in moved:
+                os.rename(os.path.join(old, n), os.path.join(home, n))
+            raise
+
+    def _unzip(self, part, folder):
+        root = os.path.realpath(folder)
         with zipfile.ZipFile(part) as z:
             for name in z.namelist():
                 if os.path.commonpath([root, os.path.realpath(os.path.join(root, name))]) != root:
@@ -167,12 +262,13 @@ class Store:
     def _ask(self, game):
         self.releases[game["id"]] = ask_release(game)
 
-    def download(self, game):
+    def download(self, game, target=None):
+        """Get a game, or with `target` update that copy of it."""
         old = self.downloads.get(game["id"])
         rel = self.releases[game["id"]]
         if rel.state != "ready" or (old and old.state in ("waiting", "loading", "unpacking")):
             return
-        d = self.downloads[game["id"]] = Download(game, rel, self.library)
+        d = self.downloads[game["id"]] = Download(game, rel, self.library, target)
         with self._lock:
             self._queue.append(d)
             if self._busy:

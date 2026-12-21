@@ -34,6 +34,7 @@ W, H = 1040, 680
 COLS, CARD_W, CARD_H, GAP = 4, 236, 276, 16
 TOP = 128
 BG, PANEL, INK, MUTED = (22, 24, 33), (36, 39, 52), (236, 238, 245), (150, 156, 178)
+ORANGE = (214, 128, 40)
 GREEN, BLUE, RED, GREY, GOLD = (64, 184, 92), (64, 132, 236), (214, 76, 70), (78, 82, 100), (255, 206, 84)
 
 
@@ -91,7 +92,8 @@ class Fonts(dict):
 
 
 class App:
-    def __init__(self, roots=None, scanner_roots_first=None):
+    def __init__(self, roots=None, scanner_roots_first=None, instant=True):
+        self.instant = instant           # off in the self-test: it must not see this PC's real games
         pygame.init()
         pygame.display.set_caption("CC Game Launcher")
         self.screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
@@ -136,13 +138,14 @@ class App:
         known = [c for c in self.state.get("known", []) if isinstance(c, str)]
         self.scanner = scan.Scanner(self.store.games, known=known,
                                     first=self.first if self.first is not None else likely_places(),
-                                    roots=self.roots).start()
+                                    roots=self.roots, instant=self.instant).start()
         self.saved_changes = -1
 
     def copy(self, g):
         d = self.store.downloads.get(g["id"])
-        if d and d.state == "done" and os.path.isfile(d.path):
-            self.scanner.look_at(d.path)
+        if d and d.state == "done" and d.noted is not self.scanner:     # once for each scan
+            d.noted = self.scanner
+            self.scanner.refresh(d.path)
         return self.scanner.best(g["id"], LIBRARY)
 
     def remember(self):
@@ -155,6 +158,20 @@ class App:
             self.state["known"] = sorted(set(paths + old))[:500]
             save_state(self.state)
 
+    def outdated(self, g):
+        """The copy to update, when GitHub has a newer version of a game on this PC."""
+        have, rel, d = self.copy(g), self.store.releases.get(g["id"]), self.store.downloads.get(g["id"])
+        if not have or not rel or rel.state != "ready" or not self.scanner.done:
+            return None                    # until the search is done, a newer copy may still turn up
+        if d and (d.state in ("waiting", "loading", "unpacking")
+                  or d.state == "done" and d.release.version == rel.version):
+            return None
+        # a copy with no version is from before the tag, so it is old
+        return have if scan.number(rel.version) > scan.number(have["version"]) else None
+
+    def updates(self):
+        return [g for g in self.store.games if self.outdated(g)]
+
     def status(self, g):
         """(button text, colour, action, detail line)"""
         have = self.copy(g)
@@ -162,15 +179,17 @@ class App:
         d = self.store.downloads.get(g["id"])
         if d and d.state in ("waiting", "loading", "unpacking"):
             text = {"waiting": "Waiting...", "unpacking": "Unpacking..."}.get(d.state, "%d%%" % (d.progress * 100))
-            return text, BLUE, None, "Downloading %s" % fmt_mb(rel.size)
+            return text, BLUE, None, "%s %s" % ("Updating," if d.target else "Downloading", fmt_mb(d.release.size))
         if have:
             v = have["version"]
             line = ("Version %s" % v) if v else "Installed"
-            if rel and rel.state == "ready" and v and scan.number(rel.version) > scan.number(v):
-                line = "%s, updates to %s when played" % (line, rel.version)
+            if self.outdated(g):
+                line = d.problem if d and d.state == "failed" else "%s, %s is out" % (line, rel.version)
             return "PLAY", GREEN, "play", line
         if d and d.state == "failed":
             return "TRY AGAIN", RED, "download", d.problem
+        if not self.scanner.done:          # not found YET: never offer a download for a game you may have
+            return "Still looking...", GREY, None, "Searching your PC for it first"
         if not rel or rel.state == "asking":
             return "Checking...", GREY, None, "Asking GitHub"
         if rel.state == "none":
@@ -180,6 +199,8 @@ class App:
         return "DOWNLOAD", BLUE, "download", "Version %s, %s" % (rel.version, fmt_mb(rel.size))
 
     def missing(self):
+        if not self.scanner.done:
+            return []
         return [g for g in self.store.games if not self.copy(g)
                 and self.store.releases.get(g["id"]) and self.store.releases[g["id"]].state == "ready"
                 and not (self.store.downloads.get(g["id"])
@@ -196,12 +217,18 @@ class App:
                 self.say("Could not start %s: %s" % (game["name"], e))
         elif action == "download":
             self.store.download(game)
+        elif action in ("update_game", "update_all"):
+            for g in [game] if game else self.updates():
+                have = self.outdated(g)
+                if have:
+                    self.store.download(g, target=have["path"])
         elif action == "all":
             for g in self.missing():
                 self.store.download(g)
         elif action == "retry":
             self.store.refresh(have_covers=self.covers)
         elif action == "rescan":
+            self.store.refresh(have_covers=self.covers)      # new versions too
             self.rescan()
             self.say("Looking for your games again...")
         elif action == "folder":
@@ -269,22 +296,35 @@ class App:
         self.text("GAME LAUNCHER", (72, 32), 30, INK, True, "midleft")
         sc = self.scanner
         if not sc.done:
-            look = "Looking for your games... %d programs checked" % sc.exes
+            look = "Found %d of %d so far, still looking... (%d folders)" % (have, len(games), sc.folders)
         else:
             look = "Found %d of %d games on this PC" % (have, len(games))
         self.text(look, (W - 150, 32), 15, MUTED, anchor="midright", width=420)
         self.button(pygame.Rect(W - 134, 16, 112, 32), "Look again", GREY, "rescan", size=15)
 
         # the "get the rest" bar
-        rest = self.missing()
+        rest, newer = self.missing(), self.updates()
         bar = pygame.Rect(24, 78, W - 48, 38)
-        if rest:
+        if rest or newer:
             pygame.draw.rect(s, (44, 56, 92), bar, border_radius=8)
-            names = ", ".join(g["name"] for g in rest)
-            self.text("You have %d of %d CC games. You can get the rest: %s" % (have, len(games), names),
-                      (bar.x + 14, bar.centery), 15, INK, anchor="midleft", width=bar.w - 230)
-            self.button(pygame.Rect(bar.right - 200, bar.y + 4, 194, 30),
-                        "Download %s" % ("all %d" % len(rest) if len(rest) > 1 else "it"), BLUE, "all", size=15)
+            x = bar.right - 6
+            if rest:
+                x -= 160
+                self.button(pygame.Rect(x, bar.y + 4, 160, 30),
+                            "Download %s" % ("all %d" % len(rest) if len(rest) > 1 else "it"), BLUE, "all", size=15)
+                x -= 8
+            if newer:
+                x -= 160
+                self.button(pygame.Rect(x, bar.y + 4, 160, 30),
+                            "Update %s" % ("all %d" % len(newer) if len(newer) > 1 else "it"), ORANGE,
+                            "update_all", size=15)
+            words = []
+            if newer:
+                words.append("New version of %s." % ", ".join(g["name"] for g in newer))
+            if rest:
+                words.append("You have %d of %d CC games. You can get the rest: %s"
+                             % (have, len(games), ", ".join(g["name"] for g in rest)))
+            self.text("  ".join(words), (bar.x + 14, bar.centery), 15, INK, anchor="midleft", width=x - bar.x - 26)
         elif sc.quick_done and have == len(games):
             self.text("You have every CC game. Nice!", (bar.x + 4, bar.centery), 17, GOLD, True, "midleft")
 
@@ -338,6 +378,10 @@ class App:
             pygame.draw.rect(s, GREY, btn, border_radius=8)
             pygame.draw.rect(s, BLUE, (btn.x, btn.y, max(16, int(btn.w * d.progress)), btn.h), border_radius=8)
             self.text(label, btn.center, 17, INK, True, "center")
+        elif self.outdated(g):              # still playable as it is, updating is up to you
+            half = (btn.w - 8) // 2
+            self.button(pygame.Rect(btn.x, btn.y, half, btn.h), label, col, action, g)
+            self.button(pygame.Rect(btn.right - half, btn.y, half, btn.h), "UPDATE", ORANGE, "update_game", g)
         else:
             self.button(btn, label, col, action, g)
 
@@ -456,7 +500,7 @@ def selftest(out):
     shutil.copy(me, os.path.join(disk, "deep", "a", "b", "renamed copy.exe"))       # tag survives renaming
     shutil.copy(me, os.path.join(disk, "node_modules", "Tagged.exe"))              # skipped folder
 
-    app = App(roots=[disk], scanner_roots_first=[])
+    app = App(roots=[disk], scanner_roots_first=[], instant=False)
 
     def pump(secs, until=lambda: False):
         t = time.time()
@@ -480,6 +524,19 @@ def selftest(out):
     check(app.status(games["games"][1])[0] == "DOWNLOAD", "a missing game says DOWNLOAD")
     pygame.image.save(app.screen, os.path.join(out, "1_found.png"))
 
+    if tagged:
+        old = app.outdated(first)
+        check(old is not None, "a newer release is noticed")
+        click = [b for b in app.buttons if b[1] == "update_game"]
+        check(len(click) == 1, "the card has an UPDATE button")
+        with open(old["path"], "ab") as f:
+            f.write(b"old")                 # so that the update changes something
+        app.click(click[0][0].center)
+        pump(30, lambda: app.store.downloads[first["id"]].state in ("done", "failed"))
+        with open(old["path"], "rb") as f:
+            check(f.read() == exe_bytes, "updated in place, and it kept its own name")
+        check(app.status(first)[0] == "PLAY" and not app.outdated(first), "after that: PLAY, nothing to update")
+
     bar = [b for b in app.buttons if b[1] == "all"]
     check(bool(bar), "the 'get the rest' bar shows")
     app.click(bar[0][0].center)
@@ -494,8 +551,7 @@ def selftest(out):
     check(bad and bad.state == "failed" and not os.listdir(bad.folder), "damaged download refused and cleaned up")
     check(app.status(games["games"][2])[0] == "TRY AGAIN", "failed download offers TRY AGAIN")
     if tagged:
-        t = app.store.downloads.get(first["id"])
-        check(t is None, "a game already on the PC is not downloaded again")
+        check(not os.path.exists(os.path.join(LIBRARY, "Tagged Game")), "a game already on the PC is not downloaded again")
     pump(0.5)
     pygame.image.save(app.screen, os.path.join(out, "3_after.png"))
     app.remember()
@@ -504,7 +560,7 @@ def selftest(out):
     # a second start finds them straight away, from what it remembered
     app.scanner.stop = True
     pygame.quit()
-    again = App(roots=[], scanner_roots_first=[])
+    again = App(roots=[], scanner_roots_first=[], instant=False)
     t = time.time()
     while again.copy(games["games"][1]) is None and time.time() - t < 15:
         again.step()                # the GitHub list arrives, then it looks again

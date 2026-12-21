@@ -10,8 +10,15 @@ It updates itself, and so does every game.
 
 Every CC game's exe has a `CCGame` entry in its version info (where Windows keeps the file version).
 The launcher reads that tag, so it finds a game even when the exe is renamed or moved.
-It looks in the usual places first (its own `CC Games` folder in your user folder, Desktop, Downloads,
-Documents), then through all your drives in the background, and remembers what it found for next time.
+It asks Windows first: games running now, the programs you've started before, and your shortcuts. That
+takes under a second. Then it looks through the usual folders and all your drives in the background, many
+folders at a time, and remembers what it found for next time. While it's still looking, a game it hasn't
+found yet says "Still looking..." instead of offering a download you may not need.
+
+When a game has a newer version, its card gets an UPDATE button (and there is an "Update all" at the top).
+The launcher downloads and checks the new version, then swaps it in right where your copy is. If the game
+is running it asks you to close it first, and if anything goes wrong the old version stays. The games still
+update themselves too, so they don't need the launcher.
 Nothing is run while looking, and nothing leaves your PC. Older copies made before the tag existed are
 recognised by their file name.
 
