@@ -1,0 +1,524 @@
+"""CC Game Launcher: finds the CC games on this PC by their tag, plays them, and downloads the rest from GitHub.
+
+Run:        py -3.9 launcher.py
+Self-test:  py -3.9 launcher.py --selftest OUTDIR   (no window, no internet: a fake GitHub on localhost)
+"""
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+
+if "--selftest" in sys.argv:
+    os.environ["SDL_VIDEODRIVER"] = "dummy"
+    os.environ["SDL_AUDIODRIVER"] = "dummy"
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+
+import warnings
+warnings.filterwarnings("ignore")
+import pygame
+
+import cc_update
+from cc_version import VERSION
+import scan
+from store import Store
+
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+HOME = os.path.expanduser("~")
+LIBRARY = os.environ.get("CC_LIBRARY") or os.path.join(HOME, "CC Games")
+STATE_DIR = os.environ.get("CC_STATE_DIR") or os.path.join(os.environ.get("APPDATA", HOME), "CCGameLauncher")
+STATE = os.path.join(STATE_DIR, "state.json")
+
+W, H = 1040, 680
+COLS, CARD_W, CARD_H, GAP = 4, 236, 276, 16
+TOP = 128
+BG, PANEL, INK, MUTED = (22, 24, 33), (36, 39, 52), (236, 238, 245), (150, 156, 178)
+GREEN, BLUE, RED, GREY, GOLD = (64, 184, 92), (64, 132, 236), (214, 76, 70), (78, 82, 100), (255, 206, 84)
+
+
+def likely_places():
+    """Where games tend to be: looked through first, before the whole disk."""
+    places = [LIBRARY]
+    for base in (HOME, os.path.join(HOME, "OneDrive")):
+        places += [os.path.join(base, n) for n in ("Desktop", "Downloads", "Documents")]
+    places.append(os.path.join(os.environ.get("LOCALAPPDATA", HOME), "Programs"))
+    return places
+
+
+def load_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(data):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(STATE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(STATE + ".tmp", STATE)
+    except OSError:
+        pass
+
+
+def launch(path):
+    """Start a game on its own, so closing the launcher doesn't close the game."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("_MEI", "_PYI"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"     # a packaged game must unpack itself, not use our files
+    if getattr(sys, "frozen", False):
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    flags = 0x00000008 | 0x00000200                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen([path], cwd=os.path.dirname(path), env=env, creationflags=flags, close_fds=True)
+
+
+def fmt_mb(n):
+    return "%.0f MB" % (n / 1e6)
+
+
+class Fonts(dict):
+    """Each size is loaded the first time it is needed."""
+
+    def __init__(self, names, bold):
+        super().__init__()
+        self.names, self.is_bold = names, bold
+
+    def __missing__(self, size):
+        f = self[size] = pygame.font.SysFont(self.names, size, bold=self.is_bold)
+        return f
+
+
+class App:
+    def __init__(self, roots=None, scanner_roots_first=None):
+        pygame.init()
+        pygame.display.set_caption("CC Game Launcher")
+        self.screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
+        try:
+            pygame.display.set_icon(pygame.image.load(os.path.join(HERE, "covers", "icon.png")))
+        except (pygame.error, FileNotFoundError):
+            pass
+        self.font = Fonts("segoeui,arial", False)
+        self.bold = Fonts("segoeuisemibold,segoeui,arial", True)
+        with open(os.path.join(HERE, "games.json"), encoding="utf-8") as f:
+            self.store = Store(json.load(f), LIBRARY)
+        self.covers = {}
+        for g in self.store.games:
+            self.load_cover(g["id"])
+        self.store.refresh(have_covers=self.covers)
+        self.state = load_state()
+        os.makedirs(STATE_DIR, exist_ok=True)     # also tells the games the launcher is here
+        self.roots, self.first = roots, scanner_roots_first
+        self.scanner = None
+        self.rescan()
+        self.buttons = []            # (rect, action, game)
+        self.scroll = 0
+        self.message, self.message_until = "", 0.0
+        self.running = True
+        cc_update.start()
+
+    # ------------------------------------------------------------------ data
+    def load_cover(self, gid, data=None):
+        try:
+            if data is not None:
+                import io
+                img = pygame.image.load(io.BytesIO(data), "cover.png")
+            else:
+                img = pygame.image.load(os.path.join(HERE, "covers", gid + ".png"))
+            self.covers[gid] = pygame.transform.smoothscale(img.convert(), (CARD_W, 133))
+        except (pygame.error, FileNotFoundError, ValueError):
+            pass
+
+    def rescan(self):
+        if self.scanner:
+            self.scanner.stop = True
+        known = [c for c in self.state.get("known", []) if isinstance(c, str)]
+        self.scanner = scan.Scanner(self.store.games, known=known,
+                                    first=self.first if self.first is not None else likely_places(),
+                                    roots=self.roots).start()
+        self.saved_changes = -1
+
+    def copy(self, g):
+        d = self.store.downloads.get(g["id"])
+        if d and d.state == "done" and os.path.isfile(d.path):
+            self.scanner.look_at(d.path)
+        return self.scanner.best(g["id"], LIBRARY)
+
+    def remember(self):
+        """Keep where games were found, so the next start shows them at once."""
+        if self.scanner.changed != self.saved_changes:
+            self.saved_changes = self.scanner.changed
+            paths = [c["path"] for copies in list(self.scanner.found.values()) for c in copies]
+            # a scan that has only just begun must not forget what earlier ones found
+            old = [p for p in self.state.get("known", []) if isinstance(p, str) and os.path.isfile(p)]
+            self.state["known"] = sorted(set(paths + old))[:500]
+            save_state(self.state)
+
+    def status(self, g):
+        """(button text, colour, action, detail line)"""
+        have = self.copy(g)
+        rel = self.store.releases.get(g["id"])
+        d = self.store.downloads.get(g["id"])
+        if d and d.state in ("waiting", "loading", "unpacking"):
+            text = {"waiting": "Waiting...", "unpacking": "Unpacking..."}.get(d.state, "%d%%" % (d.progress * 100))
+            return text, BLUE, None, "Downloading %s" % fmt_mb(rel.size)
+        if have:
+            v = have["version"]
+            line = ("Version %s" % v) if v else "Installed"
+            if rel and rel.state == "ready" and v and scan.number(rel.version) > scan.number(v):
+                line = "%s, updates to %s when played" % (line, rel.version)
+            return "PLAY", GREEN, "play", line
+        if d and d.state == "failed":
+            return "TRY AGAIN", RED, "download", d.problem
+        if not rel or rel.state == "asking":
+            return "Checking...", GREY, None, "Asking GitHub"
+        if rel.state == "none":
+            return "Not out yet", GREY, None, "No release on GitHub yet"
+        if rel.state == "offline":
+            return "Offline", GREY, "retry", "Can't reach GitHub - click to retry"
+        return "DOWNLOAD", BLUE, "download", "Version %s, %s" % (rel.version, fmt_mb(rel.size))
+
+    def missing(self):
+        return [g for g in self.store.games if not self.copy(g)
+                and self.store.releases.get(g["id"]) and self.store.releases[g["id"]].state == "ready"
+                and not (self.store.downloads.get(g["id"])
+                         and self.store.downloads[g["id"]].state in ("waiting", "loading", "unpacking"))]
+
+    # ------------------------------------------------------------------ actions
+    def do(self, action, game):
+        if action == "play":
+            have = self.copy(game)
+            try:
+                launch(have["path"])
+                self.say("Starting %s..." % game["name"])
+            except OSError as e:
+                self.say("Could not start %s: %s" % (game["name"], e))
+        elif action == "download":
+            self.store.download(game)
+        elif action == "all":
+            for g in self.missing():
+                self.store.download(g)
+        elif action == "retry":
+            self.store.refresh(have_covers=self.covers)
+        elif action == "rescan":
+            self.rescan()
+            self.say("Looking for your games again...")
+        elif action == "folder":
+            os.makedirs(LIBRARY, exist_ok=True)
+            os.startfile(LIBRARY)
+        elif action == "update":
+            if cc_update.restart():
+                self.running = False
+
+    def say(self, text, secs=3.0):
+        self.message, self.message_until = text, time.time() + secs
+
+    def click(self, pos):
+        for rect, action, game in self.buttons:
+            if action and rect.collidepoint(pos):
+                self.do(action, game)
+                return action
+        return None
+
+    # ------------------------------------------------------------------ drawing
+    def text(self, s, pos, size=15, col=INK, bold=False, anchor="topleft", width=None):
+        f = (self.bold if bold else self.font)[size]
+        if width:
+            while f.size(s)[0] > width and len(s) > 3:
+                s = s[:-4] + "..."
+        img = f.render(s, True, col)
+        r = img.get_rect(**{anchor: pos})
+        self.screen.blit(img, r)
+        return r
+
+    def wrap(self, s, width, size=13):
+        words, lines, cur = s.split(), [], ""
+        for w in words:
+            t = (cur + " " + w).strip()
+            if self.font[size].size(t)[0] <= width:
+                cur = t
+            else:
+                lines.append(cur)
+                cur = w
+        return lines + [cur] if cur else lines
+
+    def button(self, rect, label, col, action, game=None, size=17):
+        hover = action and rect.collidepoint(pygame.mouse.get_pos())
+        c = tuple(min(255, v + 25) for v in col) if hover else col
+        pygame.draw.rect(self.screen, c, rect, border_radius=8)
+        self.text(label, rect.center, size, INK, True, "center")
+        self.buttons.append((rect, action, game))
+
+    def draw(self):
+        for gid, data in list(self.store.covers.items()):
+            self.store.covers.pop(gid)
+            self.load_cover(gid, data)
+        if self.store.new_list is not None:     # a newer list from GitHub: look out for its games too
+            self.store.new_list = None
+            self.rescan()                        # from the start: it may have passed one already
+        s = self.screen
+        s.fill(BG)
+        self.buttons = []
+        games = self.store.games
+        have = sum(1 for g in games if self.copy(g))
+
+        # header
+        pygame.draw.rect(s, PANEL, (0, 0, W, 64))
+        self.text("CC", (24, 32), 30, GOLD, True, "midleft")
+        self.text("GAME LAUNCHER", (72, 32), 30, INK, True, "midleft")
+        sc = self.scanner
+        if not sc.done:
+            look = "Looking for your games... %d programs checked" % sc.exes
+        else:
+            look = "Found %d of %d games on this PC" % (have, len(games))
+        self.text(look, (W - 150, 32), 15, MUTED, anchor="midright", width=420)
+        self.button(pygame.Rect(W - 134, 16, 112, 32), "Look again", GREY, "rescan", size=15)
+
+        # the "get the rest" bar
+        rest = self.missing()
+        bar = pygame.Rect(24, 78, W - 48, 38)
+        if rest:
+            pygame.draw.rect(s, (44, 56, 92), bar, border_radius=8)
+            names = ", ".join(g["name"] for g in rest)
+            self.text("You have %d of %d CC games. You can get the rest: %s" % (have, len(games), names),
+                      (bar.x + 14, bar.centery), 15, INK, anchor="midleft", width=bar.w - 230)
+            self.button(pygame.Rect(bar.right - 200, bar.y + 4, 194, 30),
+                        "Download %s" % ("all %d" % len(rest) if len(rest) > 1 else "it"), BLUE, "all", size=15)
+        elif sc.quick_done and have == len(games):
+            self.text("You have every CC game. Nice!", (bar.x + 4, bar.centery), 17, GOLD, True, "midleft")
+
+        # cards
+        area = pygame.Rect(0, TOP, W, H - TOP - 40)
+        rows = (len(games) + COLS - 1) // COLS
+        self.scroll = max(0, min(self.scroll, rows * (CARD_H + GAP) - area.h))
+        s.set_clip(area)
+        x0 = (W - (COLS * CARD_W + (COLS - 1) * GAP)) // 2
+        for i, g in enumerate(games):
+            r = pygame.Rect(x0 + (i % COLS) * (CARD_W + GAP), TOP + (i // COLS) * (CARD_H + GAP) - self.scroll,
+                            CARD_W, CARD_H)
+            if r.bottom < area.top or r.top > area.bottom:
+                continue
+            self.card(r, g)
+        s.set_clip(None)
+
+        # footer
+        foot = "Downloads go to %s" % LIBRARY
+        self.text(foot, (24, H - 20), 13, MUTED, anchor="midleft")
+        self.button(pygame.Rect(24 + self.font[13].size(foot)[0] + 10, H - 31, 96, 22), "Open folder", GREY,
+                    "folder", size=13)
+        if cc_update.state == "ready":
+            self.button(pygame.Rect(W - 250, H - 33, 226, 26), "Launcher %s: restart" % cc_update.found, GREEN,
+                        "update", size=13)
+        else:
+            self.text("v" + VERSION, (W - 24, H - 20), 13, MUTED, anchor="midright")
+        if self.message and time.time() < self.message_until:
+            self.text(self.message, (W // 2, H - 20), 15, GOLD, True, "center")
+
+    def card(self, r, g):
+        s = self.screen
+        pygame.draw.rect(s, PANEL, r, border_radius=10)
+        cover = self.covers.get(g["id"])
+        top = pygame.Rect(r.x, r.y, CARD_W, 133)
+        if cover:
+            s.set_clip(top.clip(s.get_clip()))
+            s.blit(cover, top)
+            s.set_clip(pygame.Rect(0, TOP, W, H - TOP - 40))
+        else:
+            pygame.draw.rect(s, (60, 64, 84), top, border_top_left_radius=10, border_top_right_radius=10)
+            self.text(g["name"], top.center, 20, INK, True, "center")
+        label, col, action, detail = self.status(g)
+        self.text(g["name"], (r.x + 12, r.y + 141), 20, INK, True, width=CARD_W - 24)
+        for n, line in enumerate(self.wrap(g["about"], CARD_W - 24)[:2]):
+            self.text(line, (r.x + 12, r.y + 170 + n * 17), 13, MUTED)
+        self.text(detail, (r.x + 12, r.y + 206), 13, GOLD if label == "PLAY" else MUTED, width=CARD_W - 24)
+        btn = pygame.Rect(r.x + 12, r.bottom - 42, CARD_W - 24, 32)
+        d = self.store.downloads.get(g["id"])
+        if d and d.state == "loading":
+            pygame.draw.rect(s, GREY, btn, border_radius=8)
+            pygame.draw.rect(s, BLUE, (btn.x, btn.y, max(16, int(btn.w * d.progress)), btn.h), border_radius=8)
+            self.text(label, btn.center, 17, INK, True, "center")
+        else:
+            self.button(btn, label, col, action, g)
+
+    # ------------------------------------------------------------------ loop
+    def step(self):
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                self.running = False
+            elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
+                self.click(e.pos)
+            elif e.type == pygame.MOUSEWHEEL:
+                self.scroll -= e.y * 60
+        self.remember()
+        self.draw()
+        pygame.display.flip()
+
+    def run(self):
+        clock = pygame.time.Clock()
+        while self.running:
+            self.step()
+            clock.tick(30)
+        self.scanner.stop = True
+        pygame.quit()
+
+
+# ---------------------------------------------------------------------- self-test
+def selftest(out):
+    """Fake GitHub on localhost: a game list, releases and downloads. Checks find, download, play-state and tags."""
+    import hashlib
+    import shutil
+    import tempfile
+    import threading
+    import zipfile
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    os.makedirs(out, exist_ok=True)
+    if sys.stdout is None:          # the packaged launcher has no console: write to a file instead
+        sys.stdout = sys.stderr = open(os.path.join(out, "selftest.log"), "w", encoding="utf-8")
+    work = tempfile.mkdtemp(prefix="cc_launcher_test_")
+    fails = []
+
+    def check(ok, what):
+        print(("PASS " if ok else "FAIL ") + what, flush=True)
+        if not ok:
+            fails.append(what)
+
+    # an exe with a CC tag: when packaged, this launcher itself (tag "cc-game-launcher")
+    me = sys.executable
+    tagged = scan.read_tag(me)[0] == "cc-game-launcher"
+    with open(me, "rb") as f:
+        exe_bytes = f.read()
+    zbuf = os.path.join(work, "game.zip")
+    with zipfile.ZipFile(zbuf, "w") as z:
+        z.writestr("Zipped Game/readme.txt", "hi")
+        # an untagged exe, known by its name only (a copy of this one would carry the launcher's tag)
+        z.write(os.path.join(os.environ["SystemRoot"], "System32", "where.exe"), "Zipped Game/ZippedGame.exe")
+    with open(zbuf, "rb") as f:
+        zip_bytes = f.read()
+    files = {"/dl/Tagged.exe": exe_bytes, "/dl/game.zip": zip_bytes, "/dl/bad.exe": b"MZ broken"}
+    games = {"games": [
+        {"id": "cc-game-launcher" if tagged else "tagged", "name": "Tagged Game", "about": "Found by its tag.",
+         "repo": "chaz434343434/tagged", "asset": "Tagged.exe", "exe": "Tagged.exe"},
+        {"id": "zipped", "name": "Zipped Game", "about": "Comes as a zip.", "repo": "chaz434343434/zipped",
+         "asset": "Zipped.v*.zip", "exe": "ZippedGame.exe"},
+        {"id": "broken", "name": "Broken Download", "about": "Checksum is wrong.", "repo": "chaz434343434/broken",
+         "asset": "bad.exe", "exe": "Bad.exe"},
+        {"id": "unreleased", "name": "Unreleased", "about": "No release yet.", "repo": "chaz434343434/unreleased",
+         "asset": "U.exe", "exe": "U.exe"},
+        {"id": "sneaky", "name": "Sneaky", "about": "Another account: dropped.", "repo": "someone/else",
+         "asset": "S.exe", "exe": "S.exe"},
+    ]}
+
+    def release(tag, name, path, sha=None):
+        data = files[path]
+        return {"tag_name": tag, "assets": [{"name": name, "size": len(data),
+                                             "browser_download_url": "http://127.0.0.1:%d%s" % (port, path),
+                                             "digest": "sha256:" + (sha or hashlib.sha256(data).hexdigest())}]}
+
+    class Fake(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            p = self.path
+            if p == "/list/games.json":
+                body = json.dumps(games).encode()
+            elif p == "/api/chaz434343434/tagged/releases/latest":
+                body = json.dumps(release("v2.0.0", "Tagged.exe", "/dl/Tagged.exe")).encode()
+            elif p == "/api/chaz434343434/zipped/releases/latest":
+                body = json.dumps(release("v1.5.0", "Zipped.v1.5.0.zip", "/dl/game.zip")).encode()
+            elif p == "/api/chaz434343434/broken/releases/latest":
+                body = json.dumps(release("v1.0.0", "bad.exe", "/dl/bad.exe", sha="0" * 64)).encode()
+            elif p in files:
+                body = files[p]
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    import store
+    store.LIST_URL = "http://127.0.0.1:%d/list/" % port
+    store.API = "http://127.0.0.1:%d/api/" % port
+    global LIBRARY, STATE_DIR, STATE
+    LIBRARY = os.path.join(work, "CC Games")
+    STATE_DIR = os.path.join(work, "state")
+    STATE = os.path.join(STATE_DIR, "state.json")
+    disk = os.path.join(work, "disk")
+    os.makedirs(os.path.join(disk, "deep", "a", "b"))
+    os.makedirs(os.path.join(disk, "node_modules"))
+    shutil.copy(me, os.path.join(disk, "deep", "a", "b", "renamed copy.exe"))       # tag survives renaming
+    shutil.copy(me, os.path.join(disk, "node_modules", "Tagged.exe"))              # skipped folder
+
+    app = App(roots=[disk], scanner_roots_first=[])
+
+    def pump(secs, until=lambda: False):
+        t = time.time()
+        while time.time() - t < secs and not until():
+            app.step()
+            time.sleep(1 / 60)
+
+    pump(20, lambda: app.scanner.done and "zipped" in app.store.releases
+         and all(r.state != "asking" for r in app.store.releases.values()))
+    ids = [g["id"] for g in app.store.games]
+    check("sneaky" not in ids and len(ids) == 4, "game list from GitHub read, other accounts dropped (%s)" % ids)
+    first = app.store.games[0]
+    if tagged:
+        found = app.scanner.found.get(first["id"], [])
+        check(len(found) == 1 and found[0]["path"].endswith("renamed copy.exe") and found[0]["tagged"],
+              "renamed copy found by its tag, skipped folder ignored (%s)" % found)
+        check(app.status(first)[0] == "PLAY", "a found game says PLAY")
+    else:
+        print("(running from source: no tagged exe to test with, the packaged self-test covers it)")
+    check(app.status(games["games"][3])[0] == "Not out yet", "no release: Not out yet")
+    check(app.status(games["games"][1])[0] == "DOWNLOAD", "a missing game says DOWNLOAD")
+    pygame.image.save(app.screen, os.path.join(out, "1_found.png"))
+
+    bar = [b for b in app.buttons if b[1] == "all"]
+    check(bool(bar), "the 'get the rest' bar shows")
+    app.click(bar[0][0].center)
+    pump(1)
+    pygame.image.save(app.screen, os.path.join(out, "2_downloading.png"))
+    done = lambda: all(d.state in ("done", "failed") for d in app.store.downloads.values())
+    pump(60, done)
+    zipped = app.store.downloads.get("zipped")
+    check(zipped and zipped.state == "done" and os.path.isfile(zipped.path), "zip downloaded and unpacked")
+    check(app.status(games["games"][1])[0] == "PLAY", "a downloaded game says PLAY")
+    bad = app.store.downloads.get("broken")
+    check(bad and bad.state == "failed" and not os.listdir(bad.folder), "damaged download refused and cleaned up")
+    check(app.status(games["games"][2])[0] == "TRY AGAIN", "failed download offers TRY AGAIN")
+    if tagged:
+        t = app.store.downloads.get(first["id"])
+        check(t is None, "a game already on the PC is not downloaded again")
+    pump(0.5)
+    pygame.image.save(app.screen, os.path.join(out, "3_after.png"))
+    app.remember()
+    check(os.path.isfile(STATE), "found games remembered for next time")
+
+    # a second start finds them straight away, from what it remembered
+    app.scanner.stop = True
+    pygame.quit()
+    again = App(roots=[], scanner_roots_first=[])
+    t = time.time()
+    while again.copy(games["games"][1]) is None and time.time() - t < 15:
+        again.step()                # the GitHub list arrives, then it looks again
+        time.sleep(1 / 60)
+    check(again.copy(games["games"][1]) is not None, "next start finds the downloaded game from memory")
+    srv.shutdown()
+    pygame.quit()
+    shutil.rmtree(work, ignore_errors=True)
+    print("SELFTEST", "OK" if not fails else "FAILED: %s" % fails)
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        i = sys.argv.index("--selftest")
+        sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else "selftest_out"))
+    App().run()
