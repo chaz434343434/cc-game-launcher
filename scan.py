@@ -290,14 +290,31 @@ class Scanner:
         if not os.path.isfile(path):
             return
         self.exes += 1
+        try:
+            changed = os.path.getmtime(path)
+        except OSError:
+            changed = 0
         tag, version = read_tag(path)
         game = tag or self.by_name.get(os.path.basename(path).lower())
         if game not in self.ids:
             return
         with self.lock:
             self.found.setdefault(game, []).append(
-                {"path": os.path.abspath(path), "version": version, "tagged": bool(tag)})
+                {"path": os.path.abspath(path), "version": version, "tagged": bool(tag), "mtime": changed})
             self.changed += 1
+
+    def recheck(self):
+        """Games that changed on disk since they were read (they update themselves too): read them again."""
+        import time
+        with self.lock:
+            copies = [c for all_ in self.found.values() for c in all_]
+        for c in copies:
+            try:
+                now = os.path.getmtime(c["path"])
+            except OSError:
+                continue
+            if now != c["mtime"] and abs(time.time() - now) > 3:      # not while it is still being written
+                self.refresh(c["path"])
 
     def refresh(self, path):
         """This copy was just downloaded or updated: read its version again."""

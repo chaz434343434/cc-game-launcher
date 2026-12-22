@@ -7,6 +7,7 @@ import re
 import shutil
 import stat
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -17,6 +18,8 @@ import scan
 OWNER = "chaz434343434"
 LIST_URL = os.environ.get("CC_LIST_URL") or "https://raw.githubusercontent.com/%s/cc-game-launcher/main/" % OWNER
 API = os.environ.get("CC_API") or "https://api.github.com/repos/"      # tests use a local server
+SITE = os.environ.get("CC_SITE") or "https://github.com/"
+CHECK_EVERY = 60            # seconds between looks for new versions while the launcher is open
 MAX_SIZE = 1000 * 2 ** 20
 
 
@@ -67,6 +70,27 @@ def ask_release(game):
     except Exception:
         rel.state = "offline"
     return rel
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a):
+        return None
+
+
+def newest_tag(game):
+    """The newest version's number, or None. GitHub answers with a redirect to the release: tiny, and unlike the
+    API it has no limit of 60 questions an hour."""
+    url = SITE + game["repo"] + "/releases/latest"
+    how = [NoRedirect()] + ([urllib.request.HTTPSHandler(context=ssl_context())] if url.startswith("https") else [])
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "cc-game-launcher"})
+    try:
+        urllib.request.build_opener(*how).open(req, timeout=20).close()
+    except urllib.error.HTTPError as e:
+        m = re.search(r"/releases/tag/v?([^/]+)$", e.headers.get("Location") or "")
+        return m.group(1) if m else None
+    except Exception:
+        pass
+    return None
 
 
 STAGE = ".cc_update"        # beside the game while it is being updated, so the swap is a quick rename
@@ -237,6 +261,7 @@ class Store:
         self.downloads = {}
         self.new_list = None        # a newer list of games from GitHub, for the app to pick up
         self.covers = {}            # id -> png bytes, for games newer than this launcher
+        self._checked, self._checking, self._asked = time.time(), False, {}
         self._queue, self._lock, self._busy = [], threading.Lock(), False
 
     def refresh(self, have_covers=()):
@@ -258,6 +283,28 @@ class Store:
                     self.covers[g["id"]] = fetch(LIST_URL + "covers/%s.png" % g["id"], 2 ** 21)
                 except Exception:
                     pass
+
+    def keep_checking(self):
+        """Call often: now and then it looks for new versions, so an open launcher shows them too."""
+        if not self._checking and time.time() - self._checked >= CHECK_EVERY:
+            self._checking = True
+            threading.Thread(target=self._check, daemon=True).start()
+
+    def _check(self):
+        try:
+            for g in list(self.games):
+                tag, have = newest_tag(g), self.releases[g["id"]]
+                if not tag or have.state == "asking" or (have.state == "ready" and have.version == tag):
+                    continue
+                last = self._asked.get(g["id"], ("", 0))
+                if last[0] == tag and time.time() - last[1] < 600:
+                    continue                    # asked already, its file isn't up: don't keep asking the API
+                self._asked[g["id"]] = (tag, time.time())
+                new = ask_release(g)
+                if new.state == "ready":        # otherwise keep what we knew
+                    self.releases[g["id"]] = new
+        finally:
+            self._checked, self._checking = time.time(), False
 
     def _ask(self, game):
         self.releases[game["id"]] = ask_release(game)

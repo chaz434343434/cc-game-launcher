@@ -116,6 +116,7 @@ class App:
         self.rescan()
         self.buttons = []            # (rect, action, game)
         self.scroll = 0
+        self.rechecked = time.time()
         self.message, self.message_until = "", 0.0
         self.running = True
         cc_update.start()
@@ -394,6 +395,10 @@ class App:
                 self.click(e.pos)
             elif e.type == pygame.MOUSEWHEEL:
                 self.scroll -= e.y * 60
+        self.store.keep_checking()
+        if time.time() - self.rechecked > 5:
+            self.rechecked = time.time()
+            self.scanner.recheck()
         self.remember()
         self.draw()
         pygame.display.flip()
@@ -460,18 +465,30 @@ def selftest(out):
                                              "browser_download_url": "http://127.0.0.1:%d%s" % (port, path),
                                              "digest": "sha256:" + (sha or hashlib.sha256(data).hexdigest())}]}
 
+    newest = {"/site/chaz434343434/tagged/releases/latest": "v2.0.0",
+              "/site/chaz434343434/zipped/releases/latest": "v1.5.0"}
+    asked = []
+
     class Fake(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
 
+        def do_HEAD(self):                  # github.com/<repo>/releases/latest
+            tag = newest.get(self.path)
+            self.send_response(302 if tag else 404)
+            if tag:
+                self.send_header("Location", self.path[:-6] + "tag/" + tag)
+            self.end_headers()
+
         def do_GET(self):
             p = self.path
+            asked.append(p)
             if p == "/list/games.json":
                 body = json.dumps(games).encode()
             elif p == "/api/chaz434343434/tagged/releases/latest":
                 body = json.dumps(release("v2.0.0", "Tagged.exe", "/dl/Tagged.exe")).encode()
             elif p == "/api/chaz434343434/zipped/releases/latest":
-                body = json.dumps(release("v1.5.0", "Zipped.v1.5.0.zip", "/dl/game.zip")).encode()
+                body = json.dumps(release(newest[p.replace("/api/", "/site/")], "Zipped.v1.5.0.zip", "/dl/game.zip")).encode()
             elif p == "/api/chaz434343434/broken/releases/latest":
                 body = json.dumps(release("v1.0.0", "bad.exe", "/dl/bad.exe", sha="0" * 64)).encode()
             elif p in files:
@@ -490,6 +507,8 @@ def selftest(out):
     import store
     store.LIST_URL = "http://127.0.0.1:%d/list/" % port
     store.API = "http://127.0.0.1:%d/api/" % port
+    store.SITE = "http://127.0.0.1:%d/site/" % port
+    store.CHECK_EVERY = 1
     global LIBRARY, STATE_DIR, STATE
     LIBRARY = os.path.join(work, "CC Games")
     STATE_DIR = os.path.join(work, "state")
@@ -524,6 +543,13 @@ def selftest(out):
     check(app.status(games["games"][1])[0] == "DOWNLOAD", "a missing game says DOWNLOAD")
     pygame.image.save(app.screen, os.path.join(out, "1_found.png"))
 
+    del asked[:]
+    pump(3)
+    check(not [p for p in asked if p.startswith("/api/")], "looking for new versions doesn't use up the API")
+    newest["/site/chaz434343434/zipped/releases/latest"] = "v1.6.0"
+    pump(10, lambda: app.store.releases["zipped"].version == "1.6.0")
+    check("1.6.0" in app.status(games["games"][1])[3], "a version released while the launcher is open shows up")
+
     if tagged:
         old = app.outdated(first)
         check(old is not None, "a newer release is noticed")
@@ -531,6 +557,11 @@ def selftest(out):
         check(len(click) == 1, "the card has an UPDATE button")
         with open(old["path"], "ab") as f:
             f.write(b"old")                 # so that the update changes something
+        copy = app.scanner.best(first["id"])
+        copy["version"], copy["mtime"] = "0.0.1", 0          # as if it had been read before the game updated itself
+        os.utime(old["path"], (1e9, 1e9))
+        app.scanner.recheck()
+        check(app.scanner.best(first["id"])["version"] not in ("", "0.0.1"), "a game that changed on disk is read again")
         app.click(click[0][0].center)
         pump(30, lambda: app.store.downloads[first["id"]].state in ("done", "failed"))
         with open(old["path"], "rb") as f:
