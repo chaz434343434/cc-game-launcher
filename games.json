@@ -12,7 +12,7 @@
      "repo": "chaz434343434/think-fast", "asset": "ThinkFast.exe", "exe": "ThinkFast.exe"},
     {"id": "hellhonk", "name": "HONK", "about": "Goose-powered retro shooter with 3-player co-op.",
      "repo": "chaz434343434/hellhonk", "asset": "HellHonk.exe", "exe": "HellHonk.exe"},
-    {"id": "malicious", "name": "Malicious", "about": "A little guy moves in. He shuffles your real desktop icons, then puts them back.",
+    {"id": "malicious", "name": "Malicious", "about": "A little guy shuffles your desktop icons, then puts them back.",
      "repo": "chaz434343434/malicious", "asset": "Malicious.exe", "exe": "Malicious.exe"}
   ]
 }

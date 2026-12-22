@@ -40,7 +40,7 @@ changes under you mid-game. Next time you play, it's the new one.
 3. In the game: call `cc_update.start()` once when it opens, and show `cc_update.poll()`'s message if it
    returns one. Put `cc_promo.Promo()` on the title screen (`handle` its events, `draw` it).
 4. `py -3.9 release.py 1.0.0 "First release"` tests, builds, tags, commits, pushes and publishes.
-5. Add the game to `games.json` here, with a 480x270 cover in `covers/<id>.png`, and push. Launchers
+5. Add the game to `games.json` here, with a 112x63 cover in `covers/<id>.png`, and push. Launchers
    already out there read the list from GitHub, so they see the new game without an update.
 
 Run from source: `py -3.9 launcher.py`. Self-test (fake GitHub on localhost, no window):

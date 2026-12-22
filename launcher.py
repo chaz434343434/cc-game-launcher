@@ -20,6 +20,7 @@ warnings.filterwarnings("ignore")
 import pygame
 
 import cc_update
+import pixelart
 from cc_version import VERSION
 import scan
 from store import Store
@@ -30,12 +31,13 @@ LIBRARY = os.environ.get("CC_LIBRARY") or os.path.join(HOME, "CC Games")
 STATE_DIR = os.environ.get("CC_STATE_DIR") or os.path.join(os.environ.get("APPDATA", HOME), "CCGameLauncher")
 STATE = os.path.join(STATE_DIR, "state.json")
 
-W, H = 1040, 680
-COLS, CARD_W, CARD_H, GAP = 4, 236, 276, 16
-TOP = 128
-BG, PANEL, INK, MUTED = (22, 24, 33), (36, 39, 52), (236, 238, 245), (150, 156, 178)
-ORANGE = (214, 128, 40)
-GREEN, BLUE, RED, GREY, GOLD = (64, 184, 92), (64, 132, 236), (214, 76, 70), (78, 82, 100), (255, 206, 84)
+W, H = 520, 352              # the canvas, in art pixels: shown two, three... times as big
+COLS, CARD_W, CARD_H, GAP = 4, 116, 137, 6
+COVER = (112, 63)
+TOP, FOOT = 50, 17
+PANEL, PANEL_HI, INK, MUTED = (52, 48, 76), (70, 64, 100), (244, 240, 226), (170, 162, 196)
+ORANGE = (224, 126, 44)
+GREEN, BLUE, RED, GREY, GOLD = (72, 168, 80), (62, 118, 214), (206, 70, 66), (92, 86, 122), (255, 206, 84)
 
 
 def likely_places():
@@ -79,18 +81,6 @@ def fmt_mb(n):
     return "%.0f MB" % (n / 1e6)
 
 
-class Fonts(dict):
-    """Each size is loaded the first time it is needed."""
-
-    def __init__(self, names, bold):
-        super().__init__()
-        self.names, self.is_bold = names, bold
-
-    def __missing__(self, size):
-        f = self[size] = pygame.font.SysFont(self.names, size, bold=self.is_bold)
-        return f
-
-
 UPDATE_EVERY = 300          # seconds between looks for a newer launcher while it is open
 
 
@@ -99,13 +89,17 @@ class App:
         self.instant = instant           # off in the self-test: it must not see this PC's real games
         pygame.init()
         pygame.display.set_caption("CC Game Launcher")
-        self.screen = pygame.display.set_mode((W, H), pygame.SCALED | pygame.RESIZABLE)
+        self.scale = self.first_scale()
+        self.window = pygame.display.set_mode((W * self.scale, H * self.scale), pygame.RESIZABLE)
+        self.offset = (0, 0)
+        self.screen = pygame.Surface((W, H))        # everything is drawn here, small
         try:
             pygame.display.set_icon(pygame.image.load(os.path.join(HERE, "covers", "icon.png")))
         except (pygame.error, FileNotFoundError):
             pass
-        self.font = Fonts("segoeui,arial", False)
-        self.bold = Fonts("segoeuisemibold,segoeui,arial", True)
+        self.font, self.big = pixelart.PixelFont(1), pixelart.PixelFont(2)
+        self.sky = pixelart.Sky(W, H)
+        self.down = False                           # the mouse button is held: buttons sink in
         with open(os.path.join(HERE, "games.json"), encoding="utf-8") as f:
             self.store = Store(json.load(f), LIBRARY)
         self.covers = {}
@@ -126,6 +120,27 @@ class App:
         self.opened = self.touched = self.looked = time.time()
         self.clicked = False
 
+    # ------------------------------------------------------------------ the window
+    @staticmethod
+    def first_scale():
+        """The biggest whole step that leaves some room on the screen."""
+        try:
+            w, h = pygame.display.get_desktop_sizes()[0]
+        except (pygame.error, IndexError):
+            return 2
+        return max(1, min(int(w * .85) // W, int(h * .85) // H))
+
+    def present(self):
+        w, h = self.window.get_size()
+        self.scale = max(1, min(w // W, h // H))
+        self.offset = ((w - W * self.scale) // 2, (h - H * self.scale) // 2)
+        self.window.fill(pixelart.DARK)
+        self.window.blit(pygame.transform.scale(self.screen, (W * self.scale, H * self.scale)), self.offset)
+        pygame.display.flip()
+
+    def to_canvas(self, pos):
+        return ((pos[0] - self.offset[0]) // self.scale, (pos[1] - self.offset[1]) // self.scale)
+
     # ------------------------------------------------------------------ data
     def load_cover(self, gid, data=None):
         try:
@@ -134,7 +149,9 @@ class App:
                 img = pygame.image.load(io.BytesIO(data), "cover.png")
             else:
                 img = pygame.image.load(os.path.join(HERE, "covers", gid + ".png"))
-            self.covers[gid] = pygame.transform.smoothscale(img.convert(), (CARD_W, 133))
+            if img.get_size() != COVER:
+                img = pygame.transform.smoothscale(img.convert(24), COVER)
+            self.covers[gid] = img.convert()
         except (pygame.error, FileNotFoundError, ValueError):
             pass
 
@@ -190,7 +207,7 @@ class App:
             v = have["version"]
             line = ("Version %s" % v) if v else "Installed"
             if self.outdated(g):
-                line = d.problem if d and d.state == "failed" else "%s, %s is out" % (line, rel.version)
+                line = d.problem if d and d.state == "failed" else "%s, %s is out" % (v or "Old one", rel.version)
             return "PLAY", GREEN, "play", line
         if d and d.state == "failed":
             return "TRY AGAIN", RED, "download", d.problem
@@ -201,7 +218,7 @@ class App:
         if rel.state == "none":
             return "Not out yet", GREY, None, "No release on GitHub yet"
         if rel.state == "offline":
-            return "Offline", GREY, "retry", "Can't reach GitHub - click to retry"
+            return "Offline", GREY, "retry", "Click to try again"
         return "DOWNLOAD", BLUE, "download", "Version %s, %s" % (rel.version, fmt_mb(rel.size))
 
     def missing(self):
@@ -277,32 +294,45 @@ class App:
         return None
 
     # ------------------------------------------------------------------ drawing
-    def text(self, s, pos, size=15, col=INK, bold=False, anchor="topleft", width=None):
-        f = (self.bold if bold else self.font)[size]
-        if width:
-            while f.size(s)[0] > width and len(s) > 3:
-                s = s[:-4] + "..."
-        img = f.render(s, True, col)
-        r = img.get_rect(**{anchor: pos})
-        self.screen.blit(img, r)
+    def text(self, s, pos, col=INK, big=False, anchor="topleft", width=None, shadow=pixelart.DARK):
+        f = self.big if big else self.font
+        s = str(s)
+        if width and f.width(s) > width:
+            while len(s) > 1 and f.width(s + "...") > width:
+                s = s[:-1]
+            s = s.rstrip() + "..."
+        r = pygame.Rect(0, 0, f.width(s), 7 * f.scale)      # the letters themselves, without the tails
+        setattr(r, anchor, pos)
+        self.screen.blit(f.render(s, col, shadow), r)
         return r
 
-    def wrap(self, s, width, size=13):
-        words, lines, cur = s.split(), [], ""
-        for w in words:
+    def wrap(self, s, width):
+        lines, cur = [], ""
+        for w in s.split():
             t = (cur + " " + w).strip()
-            if self.font[size].size(t)[0] <= width:
-                cur = t
-            else:
+            if cur and self.font.width(t) > width:
                 lines.append(cur)
                 cur = w
+            else:
+                cur = t
         return lines + [cur] if cur else lines
 
-    def button(self, rect, label, col, action, game=None, size=17):
-        hover = action and rect.collidepoint(pygame.mouse.get_pos())
-        c = tuple(min(255, v + 25) for v in col) if hover else col
-        pygame.draw.rect(self.screen, c, rect, border_radius=8)
-        self.text(label, rect.center, size, INK, True, "center")
+    def button(self, rect, label, col, action, game=None, icon=None):
+        over = bool(action) and rect.collidepoint(self.mouse)
+        sunk = 1 if over and self.down else 0
+        face = pixelart.shade(col, 1.15) if over else col
+        if sunk:
+            pixelart.box(self.screen, rect.move(0, 1).inflate(0, -1), face, low=face)
+        else:
+            pixelart.box(self.screen, rect, face, edge=INK if over else pixelart.DARK)
+        w = self.font.width(label) + (9 if icon else 0)
+        x, y = rect.centerx - w // 2, rect.centery - 4 + sunk
+        ink = INK if action else MUTED
+        if icon:
+            pixelart.icon(self.screen, icon, x + 1, y + 2, pixelart.DARK)
+            pixelart.icon(self.screen, icon, x, y + 1, ink)
+            x += 9
+        self.text(label, (x, y), ink)
         self.buttons.append((rect, action, game))
 
     def draw(self):
@@ -312,54 +342,53 @@ class App:
         if self.store.new_list is not None:     # a newer list from GitHub: look out for its games too
             self.store.new_list = None
             self.rescan()                        # from the start: it may have passed one already
-        s = self.screen
-        s.fill(BG)
+        s, now = self.screen, time.time()
+        self.mouse = self.to_canvas(pygame.mouse.get_pos())
+        self.sky.draw(s, now)
         self.buttons = []
         games = self.store.games
         have = sum(1 for g in games if self.copy(g))
 
         # header
-        pygame.draw.rect(s, PANEL, (0, 0, W, 64))
-        self.text("CC", (24, 32), 30, GOLD, True, "midleft")
-        self.text("GAME LAUNCHER", (72, 32), 30, INK, True, "midleft")
+        r = self.text("CC", (20, 7), GOLD, True)
+        self.text("GAME LAUNCHER", (r.right + 9, 7), INK, True)
         sc = self.scanner
+        self.button(pygame.Rect(W - 87, 7, 67, 15), "Look again", GREY, "rescan")
         if not sc.done:
-            look = "Found %d of %d so far, still looking... (%d folders)" % (have, len(games), sc.folders)
+            look = "Looking%s %d of %d" % ("." * (1 + int(now * 3) % 3), have, len(games))
         else:
-            look = "Found %d of %d games on this PC" % (have, len(games))
-        self.text(look, (W - 150, 32), 15, MUTED, anchor="midright", width=420)
-        self.button(pygame.Rect(W - 134, 16, 112, 32), "Look again", GREY, "rescan", size=15)
+            look = "Found %d of %d games" % (have, len(games))
+        self.text(look, (W - 94, 11), MUTED, anchor="topright")
 
-        # the "get the rest" bar
+        # the bar with news
         rest, newer = self.missing(), self.updates()
-        bar = pygame.Rect(24, 78, W - 48, 38)
+        bar = pygame.Rect(19, 28, W - 38, 18)
         if rest or newer:
-            pygame.draw.rect(s, (44, 56, 92), bar, border_radius=8)
-            x = bar.right - 6
+            pixelart.box(s, bar, (58, 62, 116))
+            x = bar.right - 2
             if rest:
-                x -= 160
-                self.button(pygame.Rect(x, bar.y + 4, 160, 30),
-                            "Download %s" % ("all %d" % len(rest) if len(rest) > 1 else "it"), BLUE, "all", size=15)
-                x -= 8
+                x -= 80
+                self.button(pygame.Rect(x, bar.y + 2, 79, 14),
+                            "Download %s" % ("all %d" % len(rest) if len(rest) > 1 else "it"), BLUE, "all", icon="down")
+                x -= 2
             if newer:
-                x -= 160
-                self.button(pygame.Rect(x, bar.y + 4, 160, 30),
+                x -= 70
+                self.button(pygame.Rect(x, bar.y + 2, 69, 14),
                             "Update %s" % ("all %d" % len(newer) if len(newer) > 1 else "it"), ORANGE,
-                            "update_all", size=15)
+                            "update_all", icon="up")
             words = []
             if newer:
-                words.append("New version of %s." % ", ".join(g["name"] for g in newer))
+                words.append("New version: %s!" % ", ".join(g["name"] for g in newer))
             if rest:
-                words.append("You have %d of %d CC games. You can get the rest: %s"
-                             % (have, len(games), ", ".join(g["name"] for g in rest)))
-            self.text("  ".join(words), (bar.x + 14, bar.centery), 15, INK, anchor="midleft", width=x - bar.x - 26)
+                words.append("Get the rest: %s" % ", ".join(g["name"] for g in rest))
+            self.text("  ".join(words), (bar.x + 6, bar.y + 5), INK, width=x - bar.x - 12)
         elif sc.quick_done and have == len(games):
-            self.text("You have every CC game. Nice!", (bar.x + 4, bar.centery), 17, GOLD, True, "midleft")
+            self.text("You have every CC game. Nice!", (20, 33), GOLD)
 
         # cards
-        area = pygame.Rect(0, TOP, W, H - TOP - 40)
+        area = pygame.Rect(0, TOP - 1, W, H - TOP - FOOT + 1)
         rows = (len(games) + COLS - 1) // COLS
-        self.scroll = max(0, min(self.scroll, rows * (CARD_H + GAP) - area.h))
+        self.scroll = max(0, min(self.scroll, rows * (CARD_H + GAP) - GAP + 1 - area.h))
         s.set_clip(area)
         x0 = (W - (COLS * CARD_W + (COLS - 1) * GAP)) // 2
         for i, g in enumerate(games):
@@ -371,47 +400,50 @@ class App:
         s.set_clip(None)
 
         # footer
-        foot = "Downloads go to %s" % LIBRARY
-        self.text(foot, (24, H - 20), 13, MUTED, anchor="midleft")
-        self.button(pygame.Rect(24 + self.font[13].size(foot)[0] + 10, H - 31, 96, 22), "Open folder", GREY,
-                    "folder", size=13)
-        if cc_update.state == "ready":
-            self.button(pygame.Rect(W - 250, H - 33, 226, 26), "Launcher %s: restart" % cc_update.found, GREEN,
-                        "update", size=13)
+        s.fill(pixelart.DARK, (0, H - FOOT, W, FOOT))
+        s.fill(PANEL_HI, (0, H - FOOT, W, 1))
+        y = H - 11
+        if self.message and now < self.message_until:
+            self.text(self.message, (20, y), GOLD, width=W - 190)
         else:
-            self.text("v" + VERSION, (W - 24, H - 20), 13, MUTED, anchor="midright")
-        if self.message and time.time() < self.message_until:
-            self.text(self.message, (W // 2, H - 20), 15, GOLD, True, "center")
+            r = self.text("Downloads: %s" % LIBRARY.replace("/", os.sep), (20, y), MUTED, width=W - 250)
+            self.button(pygame.Rect(r.right + 7, H - 15, 47, 14), "Open", GREY, "folder", icon="folder")
+        if cc_update.state == "ready":
+            self.button(pygame.Rect(W - 168, H - 15, 148, 14), "Launcher %s: restart" % cc_update.found, GREEN, "update")
+        else:
+            self.text("v" + VERSION, (W - 20, y), MUTED, anchor="topright")
 
     def card(self, r, g):
         s = self.screen
-        pygame.draw.rect(s, PANEL, r, border_radius=10)
+        over = r.collidepoint(self.mouse)
+        s.fill(pixelart.DARK, (r.x + 2, r.bottom, r.w - 2, 1))
+        pixelart.box(s, r, PANEL_HI if over else PANEL, edge=GOLD if over else pixelart.DARK)
+        top = pygame.Rect(r.x + 2, r.y + 2, *COVER)
         cover = self.covers.get(g["id"])
-        top = pygame.Rect(r.x, r.y, CARD_W, 133)
         if cover:
-            s.set_clip(top.clip(s.get_clip()))
             s.blit(cover, top)
-            s.set_clip(pygame.Rect(0, TOP, W, H - TOP - 40))
         else:
-            pygame.draw.rect(s, (60, 64, 84), top, border_top_left_radius=10, border_top_right_radius=10)
-            self.text(g["name"], top.center, 20, INK, True, "center")
+            s.fill((74, 66, 110), top)
+            self.text(g["name"], top.center, INK, anchor="center", width=COVER[0] - 8)
+        s.fill(pixelart.DARK, (top.x, top.bottom, top.w, 1))
         label, col, action, detail = self.status(g)
-        self.text(g["name"], (r.x + 12, r.y + 141), 20, INK, True, width=CARD_W - 24)
-        for n, line in enumerate(self.wrap(g["about"], CARD_W - 24)[:2]):
-            self.text(line, (r.x + 12, r.y + 170 + n * 17), 13, MUTED)
-        self.text(detail, (r.x + 12, r.y + 206), 13, GOLD if label == "PLAY" else MUTED, width=CARD_W - 24)
-        btn = pygame.Rect(r.x + 12, r.bottom - 42, CARD_W - 24, 32)
+        x, w = r.x + 5, CARD_W - 9
+        self.text(g["name"], (x, r.y + 70), GOLD, width=w)
+        for n, line in enumerate(self.wrap(g["about"], w)[:3]):
+            self.text(line, (x, r.y + 81 + n * 9), INK, shadow=None)
+        self.text(detail, (x, r.y + 110), MUTED, width=w, shadow=None)
+        btn = pygame.Rect(r.x + 4, r.bottom - 18, CARD_W - 8, 15)
         d = self.store.downloads.get(g["id"])
+        icons = {"play": "play", "download": "down", "retry": "again"}
         if d and d.state == "loading":
-            pygame.draw.rect(s, GREY, btn, border_radius=8)
-            pygame.draw.rect(s, BLUE, (btn.x, btn.y, max(16, int(btn.w * d.progress)), btn.h), border_radius=8)
-            self.text(label, btn.center, 17, INK, True, "center")
+            pixelart.progress(s, btn, d.progress, BLUE)
+            self.text(label, (btn.centerx, btn.y + 4), INK, anchor="midtop")
         elif self.outdated(g):              # still playable as it is, updating is up to you
-            half = (btn.w - 8) // 2
-            self.button(pygame.Rect(btn.x, btn.y, half, btn.h), label, col, action, g)
-            self.button(pygame.Rect(btn.right - half, btn.y, half, btn.h), "UPDATE", ORANGE, "update_game", g)
+            half = (btn.w - 2) // 2
+            self.button(pygame.Rect(btn.x, btn.y, half, btn.h), label, col, action, g, icon="play")
+            self.button(pygame.Rect(btn.right - half, btn.y, half, btn.h), "UPDATE", ORANGE, "update_game", g, icon="up")
         else:
-            self.button(btn, label, col, action, g)
+            self.button(btn, label, col, action, g, icon=icons.get(action))
 
     # ------------------------------------------------------------------ loop
     def step(self):
@@ -422,9 +454,12 @@ class App:
             if e.type == pygame.QUIT:
                 self.running = False
             elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
-                self.click(e.pos)
+                self.down = False
+                self.click(self.to_canvas(e.pos))
+            elif e.type == pygame.MOUSEBUTTONDOWN and e.button == 1:
+                self.down = True
             elif e.type == pygame.MOUSEWHEEL:
-                self.scroll -= e.y * 60
+                self.scroll -= e.y * 24
         if self.running and self.update_myself():
             self.restart_updated()
             if not self.running:
@@ -435,7 +470,7 @@ class App:
             self.scanner.recheck()
         self.remember()
         self.draw()
-        pygame.display.flip()
+        self.present()
 
     def run(self):
         clock = pygame.time.Clock()
@@ -602,6 +637,15 @@ def selftest(out):
             check(f.read() == exe_bytes, "updated in place, and it kept its own name")
         check(app.status(first)[0] == "PLAY" and not app.outdated(first), "after that: PLAY, nothing to update")
 
+    # clicks land on the right pixel whatever the window's size
+    for size in ((W, H), (1300, 900), (1700, 1100)):
+        app.window = pygame.display.set_mode(size, pygame.RESIZABLE)
+        app.step()
+        rect = [b for b in app.buttons if b[1] == "folder"][0][0]
+        at = [c * app.scale + o for c, o in zip(rect.center, app.offset)]
+        check(rect.collidepoint(app.to_canvas(at)) and app.window.get_at(at) == app.screen.get_at(app.to_canvas(at)),
+              "clicks fit a %dx%d window (pixels %dx)" % (size + (app.scale,)))
+
     # when it restarts into its own update
     was, now = (cc_update.state, cc_update.found), time.time()
     cc_update.state, cc_update.found = "ready", "9.9.9"
@@ -660,4 +704,8 @@ if __name__ == "__main__":
     if "--selftest" in sys.argv:
         i = sys.argv.index("--selftest")
         sys.exit(selftest(sys.argv[i + 1] if len(sys.argv) > i + 1 else "selftest_out"))
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()       # or Windows stretches the window and blurs the pixels
+    except (AttributeError, OSError):
+        pass
     App().run()
