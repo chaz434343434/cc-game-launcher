@@ -91,6 +91,9 @@ class Fonts(dict):
         return f
 
 
+UPDATE_EVERY = 300          # seconds between looks for a newer launcher while it is open
+
+
 class App:
     def __init__(self, roots=None, scanner_roots_first=None, instant=True):
         self.instant = instant           # off in the self-test: it must not see this PC's real games
@@ -120,6 +123,8 @@ class App:
         self.message, self.message_until = "", 0.0
         self.running = True
         cc_update.start()
+        self.opened = self.touched = self.looked = time.time()
+        self.clicked = False
 
     # ------------------------------------------------------------------ data
     def load_cover(self, gid, data=None):
@@ -236,8 +241,30 @@ class App:
             os.makedirs(LIBRARY, exist_ok=True)
             os.startfile(LIBRARY)
         elif action == "update":
-            if cc_update.restart():
-                self.running = False
+            self.restart_updated()
+
+    def update_myself(self, now=None, focused=None):
+        """The launcher's own updates. True when it is a good moment to restart into the new version:
+        just opened and nothing clicked yet, or left alone for a minute. Never while games are being fetched, and
+        never from the background, where the new window would jump in front of a game. Then closing does it."""
+        now = now or time.time()
+        if now - self.looked > UPDATE_EVERY:
+            self.looked = now
+            cc_update.again()
+        if cc_update.state != "ready" or os.environ.get("CC_UPDATED_TO") == cc_update.found:
+            return False                    # (the second: it has just restarted for this one, don't go round in circles)
+        if any(d.state in ("waiting", "loading", "unpacking") for d in self.store.downloads.values()):
+            return False
+        if focused is None:                 # (the tests' hidden window never has the focus)
+            focused = pygame.key.get_focused() or pygame.display.get_driver() == "dummy"
+        if not focused:
+            return False
+        return (now - self.opened < 30 and not self.clicked) or now - self.touched > 60
+
+    def restart_updated(self):
+        os.environ["CC_UPDATED_TO"] = cc_update.found
+        if cc_update.restart():
+            self.running = False
 
     def say(self, text, secs=3.0):
         self.message, self.message_until = text, time.time() + secs
@@ -389,12 +416,19 @@ class App:
     # ------------------------------------------------------------------ loop
     def step(self):
         for e in pygame.event.get():
+            if e.type in (pygame.MOUSEMOTION, pygame.MOUSEBUTTONDOWN, pygame.MOUSEWHEEL, pygame.KEYDOWN):
+                self.touched = time.time()
+                self.clicked = self.clicked or e.type != pygame.MOUSEMOTION
             if e.type == pygame.QUIT:
                 self.running = False
             elif e.type == pygame.MOUSEBUTTONUP and e.button == 1:
                 self.click(e.pos)
             elif e.type == pygame.MOUSEWHEEL:
                 self.scroll -= e.y * 60
+        if self.running and self.update_myself():
+            self.restart_updated()
+            if not self.running:
+                return
         self.store.keep_checking()
         if time.time() - self.rechecked > 5:
             self.rechecked = time.time()
@@ -567,6 +601,24 @@ def selftest(out):
         with open(old["path"], "rb") as f:
             check(f.read() == exe_bytes, "updated in place, and it kept its own name")
         check(app.status(first)[0] == "PLAY" and not app.outdated(first), "after that: PLAY, nothing to update")
+
+    # when it restarts into its own update
+    was, now = (cc_update.state, cc_update.found), time.time()
+    cc_update.state, cc_update.found = "ready", "9.9.9"
+    app.opened = app.touched = app.looked = now
+    app.clicked = False
+    check(app.update_myself(now + 5, True), "just opened: restarts into the new launcher")
+    check(not app.update_myself(now + 5, False), "not from the background")
+    app.clicked = True
+    check(not app.update_myself(now + 5, True), "not while it is being used")
+    check(app.update_myself(now + 70, True), "left alone for a minute: restarts")
+    app.store.downloads["busy"] = type("D", (), {"state": "loading"})()
+    check(not app.update_myself(now + 70, True), "not while a game is downloading")
+    del app.store.downloads["busy"]
+    os.environ["CC_UPDATED_TO"] = "9.9.9"
+    check(not app.update_myself(now + 70, True), "never twice for the same version")
+    del os.environ["CC_UPDATED_TO"]
+    cc_update.state, cc_update.found = was
 
     bar = [b for b in app.buttons if b[1] == "all"]
     check(bool(bar), "the 'get the rest' bar shows")

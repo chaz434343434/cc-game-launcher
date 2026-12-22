@@ -16,6 +16,9 @@ folders at a time, and remembers what it found for next time. While it's still l
 found yet says "Still looking..." instead of offering a download you may not need.
 
 While it's open, the launcher looks for new versions about once a minute.
+The launcher updates itself too: it restarts into its new version when you have just opened it or left it alone
+for a minute, never while you're using it or while another window is in front.
+
 When a game has a newer version, its card gets an UPDATE button (and there is an "Update all" at the top).
 The launcher downloads and checks the new version, then swaps it in right where your copy is. If the game
 is running it asks you to close it first, and if anything goes wrong the old version stays. The games still

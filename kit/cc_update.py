@@ -65,6 +65,14 @@ def start():
     atexit.register(finish)
 
 
+def again():
+    """Look once more, for programs that stay open a long time. Does nothing while one is being fetched or is ready."""
+    global _thread
+    if _thread and not _thread.is_alive() and state in ("newest", "failed"):
+        _thread = threading.Thread(target=_run, args=(sys.executable,), daemon=True)
+        _thread.start()
+
+
 def poll():
     """Call every frame if you like. Returns a message once, when an update is ready."""
     global _told

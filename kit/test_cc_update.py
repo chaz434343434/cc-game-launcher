@@ -81,6 +81,8 @@ fresh("1.2.0", b"MZ new game " * 1000)
 check(U.state == "ready" and U.poll() and U.poll() is None, "newer version downloaded, told once")
 with open(exe, "rb") as f:
     check(f.read() == b"MZ old game", "the running exe is left alone while playing")
+U.again()
+check(U.state == "ready", "looking again leaves a ready update alone")
 check(U.finish(), "swap on close")
 with open(exe, "rb") as f:
     check(f.read().startswith(b"MZ new game"), "next start is the new version")
