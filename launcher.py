@@ -113,6 +113,7 @@ class App:
         self.rescan()
         self.buttons = []            # (rect, action, game)
         self.scroll = 0
+        self.asked = None            # what Refresh was pressed for: "all" or [id]
         self.rechecked = time.time()
         self.message, self.message_until = "", 0.0
         self.running = True
@@ -248,17 +249,43 @@ class App:
         elif action == "all":
             for g in self.missing():
                 self.store.download(g)
-        elif action == "retry":
-            self.store.refresh(have_covers=self.covers)
-        elif action == "rescan":
-            self.store.refresh(have_covers=self.covers)      # new versions too
-            self.rescan()
-            self.say("Looking for your games again...")
+        elif action in ("retry", "refresh_game"):
+            if self.store.look([game]):
+                self.asked = [game["id"]]
+                self.say("Looking for a new version of %s..." % game["name"], 30)
+        elif action == "refresh":
+            if self.store.look():                            # new versions, new games,
+                self.asked = "all"
+                self.rescan()                                # and games you put on this PC yourself
+                cc_update.again()
+                self.say("Looking for updates...", 30)
         elif action == "folder":
             os.makedirs(LIBRARY, exist_ok=True)
             os.startfile(LIBRARY)
         elif action == "update":
             self.restart_updated()
+
+    def answer(self):
+        """Says what a Refresh found, once it's done."""
+        if not self.asked or self.store.looking or self.store.listing or self.store.new_list is not None or not self.scanner.done:
+            return
+        games = [g for g in self.store.games if self.asked == "all" or g["id"] in self.asked]
+        got, newer = self.store.answers, [g["name"] for g in games if self.outdated(g)]
+        self.asked = None
+        if newer:
+            self.say("New version: %s!" % ", ".join(newer), 6)
+        elif not games or all(got.get(g["id"]) == "offline" for g in games):
+            self.say("Could not reach GitHub. Are you online?", 6)
+        elif len(games) == 1:
+            g, have = games[0], self.copy(games[0])
+            rel = self.store.releases[g["id"]]
+            self.say("%s is not out yet" % g["name"] if rel.state != "ready" else
+                     "%s is up to date (%s)" % (g["name"], have["version"] or rel.version) if have else
+                     "%s %s is ready to download" % (g["name"], rel.version), 5)
+        elif any(got.get(g["id"]) == "offline" for g in games):
+            self.say("Could not check every game, try again in a moment", 6)
+        else:
+            self.say("All your games are up to date!" if any(map(self.copy, games)) else "Nothing new", 5)
 
     def update_myself(self, now=None, focused=None):
         """The launcher's own updates. True when it is a good moment to restart into the new version:
@@ -325,13 +352,15 @@ class App:
             pixelart.box(self.screen, rect.move(0, 1).inflate(0, -1), face, low=face)
         else:
             pixelart.box(self.screen, rect, face, edge=INK if over else pixelart.DARK)
-        w = self.font.width(label) + (9 if icon else 0)
+        wide = len(pixelart.ICONS[icon][0]) if icon else 0
+        w = self.font.width(label) + (wide + 4 if icon and label else wide)
         x, y = rect.centerx - w // 2, rect.centery - 4 + sunk
         ink = INK if action else MUTED
         if icon:
-            pixelart.icon(self.screen, icon, x + 1, y + 2, pixelart.DARK)
-            pixelart.icon(self.screen, icon, x, y + 1, ink)
-            x += 9
+            up = y + 1 - (wide - 5) // 2
+            pixelart.icon(self.screen, icon, x + 1, up + 1, pixelart.DARK)
+            pixelart.icon(self.screen, icon, x, up, ink)
+            x += wide + 4
         self.text(label, (x, y), ink)
         self.buttons.append((rect, action, game))
 
@@ -353,7 +382,8 @@ class App:
         r = self.text("CC", (20, 7), GOLD, True)
         self.text("GAME LAUNCHER", (r.right + 9, 7), INK, True)
         sc = self.scanner
-        self.button(pygame.Rect(W - 87, 7, 67, 15), "Look again", GREY, "rescan")
+        busy = self.asked == "all"
+        self.button(pygame.Rect(W - 87, 7, 67, 15), "Looking" if busy else "Refresh", GREY if busy else BLUE, None if busy else "refresh", icon="again")
         if not sc.done:
             look = "Looking%s %d of %d" % ("." * (1 + int(now * 3) % 3), have, len(games))
         else:
@@ -426,7 +456,11 @@ class App:
             s.fill((74, 66, 110), top)
             self.text(g["name"], top.center, INK, anchor="center", width=COVER[0] - 8)
         s.fill(pixelart.DARK, (top.x, top.bottom, top.w, 1))
+        looking = g["id"] in self.store.looking
+        self.button(pygame.Rect(top.right - 17, top.y + 2, 15, 15), "", GREY if looking else BLUE, None if looking else "refresh_game", g, icon="again")
         label, col, action, detail = self.status(g)
+        if looking:
+            detail = "Looking%s" % ("." * (1 + int(time.time() * 3) % 3))
         x, w = r.x + 5, CARD_W - 9
         self.text(g["name"], (x, r.y + 70), GOLD, width=w)
         for n, line in enumerate(self.wrap(g["about"], w)[:3]):
@@ -469,6 +503,7 @@ class App:
             self.rechecked = time.time()
             self.scanner.recheck()
         self.remember()
+        self.answer()
         self.draw()
         self.present()
 
@@ -535,7 +570,8 @@ def selftest(out):
                                              "digest": "sha256:" + (sha or hashlib.sha256(data).hexdigest())}]}
 
     newest = {"/site/chaz434343434/tagged/releases/latest": "v2.0.0",
-              "/site/chaz434343434/zipped/releases/latest": "v1.5.0"}
+              "/site/chaz434343434/zipped/releases/latest": "v1.5.0",
+              "/site/chaz434343434/broken/releases/latest": "v1.0.0"}
     asked = []
 
     class Fake(BaseHTTPRequestHandler):
@@ -618,6 +654,50 @@ def selftest(out):
     newest["/site/chaz434343434/zipped/releases/latest"] = "v1.6.0"
     pump(10, lambda: app.store.releases["zipped"].version == "1.6.0")
     check("1.6.0" in app.status(games["games"][1])[3], "a version released while the launcher is open shows up")
+
+    # the refresh buttons
+    pump(1)
+    small = [b for b in app.buttons if b[1] == "refresh_game"]
+    check(len(small) == 4 and all(r.w for r, _, _ in small), "every game has a refresh button")
+    store.CHECK_EVERY = 999                 # from here on only the buttons look
+    pump(1.5)
+    newest["/site/chaz434343434/zipped/releases/latest"] = "v1.7.0"
+    pump(1)
+    check(app.store.releases["zipped"].version == "1.6.0", "not looked yet")
+    del asked[:]
+    app.click(small[0][0].center)
+    pump(10, lambda: not app.asked)
+    check(app.store.releases["zipped"].version == "1.6.0" and app.message and not [p for p in asked if p.startswith("/api/")],
+          "refreshing one game leaves the others alone (%s)" % app.message)
+    app.click(small[1][0].center)
+    check("zipped" in app.store.looking or app.store.answers.get("zipped") == "new", "its button looks")
+    pump(10, lambda: not app.asked)
+    check(app.store.releases["zipped"].version == "1.7.0" and "1.7.0" in app.message, "and finds the new version (%s)" % app.message)
+    app.click(small[3][0].center)
+    pump(10, lambda: not app.asked)
+    check("not out yet" in app.message, "a game without a release (%s)" % app.message)
+    newest["/site/chaz434343434/zipped/releases/latest"] = "v1.8.0"
+    games["games"].append({"id": "extra", "name": "Extra Game", "about": "New in the list.", "repo": "chaz434343434/zipped",
+                           "asset": "Zipped.v*.zip", "exe": "Extra.exe"})
+    app.click([b for b in app.buttons if b[1] == "refresh"][0][0].center)
+    app.step()
+    check(not [b for b in app.buttons if b[1] == "refresh"], "the big button waits while it looks")
+    pygame.image.save(app.screen, os.path.join(out, "4_refreshing.png"))
+    pump(20, lambda: not app.asked)
+    check(app.store.releases["zipped"].version == "1.8.0" and "extra" in [g["id"] for g in app.store.games] and app.message
+          and not app.message.startswith("Looking"), "Refresh looks at all games, and for new ones (%s)" % app.message)
+    pygame.image.save(app.screen, os.path.join(out, "5_refreshed.png"))
+    site, store.SITE, api, store.API = store.SITE, "http://127.0.0.1:9/", store.API, "http://127.0.0.1:9/"
+    app.click([b for b in app.buttons if b[1] == "refresh_game"][1][0].center)
+    pump(20, lambda: not app.asked)
+    check("online" in app.message and app.store.releases["zipped"].version == "1.8.0", "offline: says so, forgets nothing")
+    store.SITE, store.API = site, api
+    games["games"].pop()
+    app.do("refresh", None)
+    pump(20, lambda: not app.asked)
+    check(len(app.store.games) == 4 and not app.message.startswith("Looking"), "and back (%s)" % app.message)
+    app.message_until = 0
+    pump(.2)
 
     if tagged:
         old = app.outdated(first)

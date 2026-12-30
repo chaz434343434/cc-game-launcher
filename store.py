@@ -261,13 +261,15 @@ class Store:
         self.downloads = {}
         self.new_list = None        # a newer list of games from GitHub, for the app to pick up
         self.covers = {}            # id -> png bytes, for games newer than this launcher
+        self.have_covers, self.looking, self.listing, self.answers = set(), set(), False, {}
         self._checked, self._checking, self._asked = time.time(), False, {}
         self._queue, self._lock, self._busy = [], threading.Lock(), False
 
     def refresh(self, have_covers=()):
         threading.Thread(target=self._refresh, args=(set(have_covers),), daemon=True).start()
 
-    def _refresh(self, have_covers):
+    def _get_list(self):
+        """The list of games may have grown."""
         try:
             games = clean_games(json.loads(fetch(LIST_URL + "games.json", 2 ** 18).decode("utf-8")))
             if games != self.games:
@@ -277,12 +279,18 @@ class Store:
         except Exception:
             pass                    # the bundled list will do
         for g in self.games:
-            threading.Thread(target=self._ask, args=(g,), daemon=True).start()
-            if g["id"] not in have_covers:
+            if g["id"] not in self.have_covers:
+                self.have_covers.add(g["id"])
                 try:
                     self.covers[g["id"]] = fetch(LIST_URL + "covers/%s.png" % g["id"], 2 ** 21)
                 except Exception:
-                    pass
+                    self.have_covers.discard(g["id"])
+
+    def _refresh(self, have_covers):
+        self.have_covers |= have_covers
+        self._get_list()
+        for g in self.games:
+            threading.Thread(target=self._ask, args=(g,), daemon=True).start()
 
     def keep_checking(self):
         """Call often: now and then it looks for new versions, so an open launcher shows them too."""
@@ -305,6 +313,51 @@ class Store:
                     self.releases[g["id"]] = new
         finally:
             self._checked, self._checking = time.time(), False
+
+    def look(self, games=None):
+        """Somebody pressed Refresh: look for new versions right now, of these games or of all (then for new games too).
+        self.looking is what it's still busy with, self.answers what came out: new | same | none | offline."""
+        ids = [g["id"] for g in (games or self.games)]
+        with self._lock:
+            if self.looking & set(ids) or games is None and self.listing:
+                return False
+            self.listing = self.listing or games is None
+            self.looking |= set(ids)
+            for i in ids:
+                self.answers.pop(i, None)
+        threading.Thread(target=self._look, args=(games,), daemon=True).start()
+        return True
+
+    def _look(self, games):
+        if games is None:
+            self._get_list()
+            games = self.games
+            with self._lock:
+                self.looking = {g["id"] for g in games}           # some may have left the list
+            self.listing = False
+        for g in games:
+            threading.Thread(target=self._look_at, args=(g,), daemon=True).start()
+
+    def _look_at(self, g):
+        """Only asks the API, which has a limit, when there really is another version."""
+        answer = "offline"
+        try:
+            tag, have = newest_tag(g), self.releases[g["id"]]
+            if tag and have.state == "ready" and have.version == tag:
+                answer = "same"
+            elif tag or have.state != "ready":
+                new = ask_release(g)
+                if new.state == "ready":
+                    answer = "same" if have.version == new.version else "new"
+                    self.releases[g["id"]] = new
+                else:
+                    answer = "none" if new.state == "none" else "offline"
+                    if have.state != "ready":                    # otherwise keep what we knew
+                        self.releases[g["id"]] = new
+        finally:
+            self.answers[g["id"]] = answer
+            with self._lock:
+                self.looking.discard(g["id"])
 
     def _ask(self, game):
         self.releases[game["id"]] = ask_release(game)

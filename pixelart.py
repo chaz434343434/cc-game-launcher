@@ -152,7 +152,7 @@ ICONS = {name: rows.split() for name, rows in {
     "play": "X.... XXX.. XXXXX XXX.. X....",
     "down": "..X.. ..X.. XXXXX .XXX. ..X..",
     "up": "..X.. .XXX. XXXXX ..X.. ..X..",
-    "again": ".XX.X X..XX X.XXX X.... .XXX.",
+    "again": "..XXX.X .X...XX X...XXX X...... X.....X .X...X. ..XXX..",
     "folder": "XX... XXXXX X...X X...X XXXXX",
 }.items()}
 

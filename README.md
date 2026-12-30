@@ -23,6 +23,8 @@ When a game has a newer version, its card gets an UPDATE button (and there is an
 The launcher downloads and checks the new version, then swaps it in right where your copy is. If the game
 is running it asks you to close it first, and if anything goes wrong the old version stays. The games still
 update themselves too, so they don't need the launcher.
+**Refresh** at the top looks for new versions of everything, new games, and games you put on your PC yourself. The round
+arrow on a game's card looks for a new version of just that game. (An open launcher also looks by itself every minute.)
 Nothing is run while looking, and nothing leaves your PC. Older copies made before the tag existed are
 recognised by their file name.
 
