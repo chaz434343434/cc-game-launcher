@@ -13,6 +13,8 @@
     {"id": "hellhonk", "name": "HONK", "about": "Goose-powered retro shooter with 3-player co-op.",
      "repo": "chaz434343434/hellhonk", "asset": "HellHonk.exe", "exe": "HellHonk.exe"},
     {"id": "malicious", "name": "Malicious", "about": "A little guy shuffles your desktop icons, then puts them back.",
-     "repo": "chaz434343434/malicious", "asset": "Malicious.exe", "exe": "Malicious.exe"}
+     "repo": "chaz434343434/malicious", "asset": "Malicious.exe", "exe": "Malicious.exe"},
+    {"id": "sunset-city", "name": "Sunset City", "about": "Steal cars, rob shops and fly over a voxel sunset city.",
+     "repo": "chaz434343434/sunset-city", "asset": "SunsetCity.exe", "exe": "SunsetCity.exe"}
   ]
 }

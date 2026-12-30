@@ -287,8 +287,35 @@ def malicious(pg, s, rnd):
     s.blit(guy, (56 - guy.get_width() // 2, 57 - guy.get_height()))
 
 
+def sunset_city(pg, s, rnd):
+    bands(pg, s, [(58, 28, 84), (92, 38, 98), (140, 50, 102), (192, 72, 96), (232, 106, 82), (250, 148, 84)], 0, 38)
+    for y in range(-15, 16):                       # the striped sun at the end of the street
+        half = int(math.sqrt(240 - y * y))
+        if not (y > 1 and y % 4 == 0):
+            s.fill((255, 218 - (y + 15) * 4, 98), (56 - half, 22 + y, half * 2, 1))
+    for x, w, h in ((0, 13, 36), (14, 9, 26), (24, 8, 17), (33, 6, 9), (99, 13, 34), (89, 9, 27), (80, 8, 15), (73, 6, 10)):
+        near = min(x, W - x - w)
+        c = (62 + near, 28 + near // 3, 84 + near // 2)
+        s.fill(c, (x, 38 - h, w, h))
+        s.fill(tuple(v + 22 for v in c), (x if x > 56 else x + w - 1, 38 - h, 1, h))      # lit by the sun
+        for y in range(38 - h + 2, 36, 4):
+            for i in range(x + 2, x + w - 2, 3):
+                if rnd.random() < .5:
+                    s.fill((255, 176, 90), (i, y, 2, 2))
+    s.fill((150, 96, 124), (0, 38, W, 25))
+    for y in range(38, 63):                        # the street
+        half = 6 + (y - 38) * 2
+        s.fill((52, 32, 70), (56 - half, y, half * 2, 1))
+        if (y - 38) % 8 < 4:
+            for k in (-1, 1):
+                s.fill((238, 200, 190), (56 + k * half // 2, y, 1 + (y - 38) // 12, 1))
+    car = pg.image.load(os.path.join(GAMES, "SunsetCity", "art", "car_back.png")).convert_alpha()
+    car = outline(pg, pg.transform.scale(car, (car.get_width() * 2, car.get_height() * 2)), (34, 18, 48))
+    s.blit(car, (56 - car.get_width() // 2, 61 - car.get_height()))
+
+
 ALL = {f.__name__.replace("_", "-"): f for f in
-       (tiny_plots, evolution_sim, drift_tag, desktop_aquarium, think_fast, hellhonk, malicious)}
+       (tiny_plots, evolution_sim, drift_tag, desktop_aquarium, think_fast, hellhonk, malicious, sunset_city)}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:                 # one process each: the games have modules with the same names
