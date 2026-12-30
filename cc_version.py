@@ -1,7 +1,7 @@
 """Everything the build and the updater need to know about the launcher."""
 GAME_ID = "cc-game-launcher"
 NAME = "CC Game Launcher"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO = "chaz434343434/cc-game-launcher"
 EXE = "CCGameLauncher.exe"
 ENTRY = "launcher.py"
